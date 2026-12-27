@@ -1,6 +1,8 @@
 // pages/api/refine.js
 // Prompt Prophet — Layer 1 and Layer 2 API Handler
 
+import { claimUse, cleanEmail, countDelivered } from "../../utils/usageLimits";
+
 // The AI model every call uses. Change it here only.
 // Retirement dates: https://platform.claude.com/docs/en/about-claude/model-deprecations
 const MODEL = "claude-sonnet-5-6";
@@ -21,82 +23,78 @@ function readReply(data) {
   return text;
 }
 
+const MAX_REQUEST_CHARS = 6000;
+const MAX_BRIEF_CHARS = 20000;
+
 export default async function handler(req, res) {
   if (req.method !== "POST") {
     return res.status(405).json({ error: "Method not allowed" });
   }
 
-  const { layer, userInput, refinedBrief, email } = req.body;
+  const { layer, userInput, refinedBrief } = req.body || {};
 
-  if (!layer || !userInput) {
+  if (layer !== 1 && layer !== 2) {
+    return res.status(400).json({ error: "Invalid layer value. Must be 1 or 2." });
+  }
+  if (typeof userInput !== "string" || !userInput.trim()) {
+    return res.status(400).json({ error: "Tell Prophet what you want first." });
+  }
+  if (userInput.length > MAX_REQUEST_CHARS) {
     return res.status(400).json({
-      error: "Missing required fields: layer and userInput are required",
+      error: `Please keep your request under ${MAX_REQUEST_CHARS.toLocaleString("en-US")} characters.`,
     });
   }
+  if (
+    layer === 2 &&
+    (typeof refinedBrief !== "string" || !refinedBrief.trim() || refinedBrief.length > MAX_BRIEF_CHARS)
+  ) {
+    return res.status(400).json({ error: "Your brief is missing or too long. Please start again." });
+  }
 
-  if (layer === 2 && !refinedBrief) {
-    return res.status(400).json({
-      error: "Layer 2 requires refinedBrief from Layer 1 output",
-    });
+  const email = cleanEmail(req.body.email);
+  if (!email) {
+    return res.status(401).json({ error: "Please enter your email to use Prompt Prophet." });
   }
 
   const apiKey = process.env.ANTHROPIC_API_KEY;
-
   if (!apiKey) {
-    return res.status(500).json({
-      error: "ANTHROPIC_API_KEY environment variable is not set",
+    console.error("ANTHROPIC_API_KEY environment variable is not set");
+    return res.status(500).json({ error: "Prompt Prophet is not set up correctly yet." });
+  }
+
+  const visitor =
+    String(req.headers?.["x-forwarded-for"] || "").split(",")[0].trim() || "unknown";
+  const use = await claimUse({ email, visitor, layer });
+  if (!use.allowed) {
+    const mine = use.reason === "email";
+    return res.status(mine ? 403 : 429).json({
+      error: mine
+        ? "You've reached today's free limit. It resets at midnight UTC."
+        : "Prompt Prophet is at its limit for today. Please try again tomorrow.",
     });
   }
 
   try {
     if (layer === 1) {
-      const response = await runLayer1(userInput, apiKey);
-      return res.status(200).json({ result: response });
+      return res.status(200).json({ result: await runLayer1(userInput, apiKey) });
     }
 
-    if (layer === 2) {
-      if (email) {
-        const count = await getDailyPromptCount(email);
-        if (count >= 5) {
-          return res.status(403).json({
-            error: "Daily prompt limit reached",
-            promptCount: count,
-          });
-        }
-      }
+    const result = await runLayer2(userInput, refinedBrief, apiKey);
 
-      const response = await runLayer2(userInput, refinedBrief, apiKey);
+    // Log to Google Sheet. A logging problem never blocks the reply.
+    await logToSheet({
+      timestamp: new Date().toISOString(),
+      email,
+      userInput,
+      promptNumber: await countDelivered(),
+    }).catch((err) => console.error("Sheet log error:", err.message));
 
-      if (email) {
-        await incrementDailyPromptCount(email);
-      }
-
-      const globalCount = await incrementGlobalCount();
-      const newCount = email ? await getDailyPromptCount(email) : null;
-
-      // Log to Google Sheet — fires async, never blocks response
-      logToSheet({
-        timestamp: new Date().toISOString(),
-        email: email || "anonymous",
-        userInput,
-        promptNumber: globalCount,
-      }).catch((err) => console.error("Sheet log error:", err.message));
-
-      return res.status(200).json({
-        result: response,
-        promptCount: newCount,
-        globalPromptNumber: globalCount,
-      });
-    }
-
-    return res.status(400).json({
-      error: "Invalid layer value. Must be 1 or 2.",
-    });
+    return res.status(200).json({ result, promptCount: use.count });
   } catch (error) {
     console.error("Prompt Prophet API error:", error);
+    await use.release(); // a failed request doesn't use up someone's free prompt
     return res.status(500).json({
-      error: "API request failed",
-      detail: error.message,
+      error: "Prompt Prophet couldn't finish that one. It didn't count against your limit.",
     });
   }
 }
@@ -114,79 +112,6 @@ async function logToSheet({ timestamp, email, userInput, promptNumber }) {
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ timestamp, email, userInput, promptNumber }),
   });
-}
-
-// ─────────────────────────────────────────────
-// REDIS HELPERS — DAILY PER USER
-// ─────────────────────────────────────────────
-
-function getDailyKey(email) {
-  const today = new Date().toISOString().slice(0, 10);
-  const normalizedEmail = email.toLowerCase().trim();
-  return `pp_daily:${normalizedEmail}:${today}`;
-}
-
-async function getDailyPromptCount(email) {
-  const kvUrl = process.env.KV_REST_API_URL;
-  const kvToken = process.env.KV_REST_API_TOKEN;
-  if (!kvUrl || !kvToken) return 0;
-
-  try {
-    const redisKey = getDailyKey(email);
-    const response = await fetch(`${kvUrl}/get/${redisKey}`, {
-      headers: { Authorization: `Bearer ${kvToken}` },
-    });
-    const data = await response.json();
-    return data.result !== null && data.result !== undefined
-      ? parseInt(data.result)
-      : 0;
-  } catch (error) {
-    console.error("Redis getDailyPromptCount error:", error.message);
-    return 0;
-  }
-}
-
-async function incrementDailyPromptCount(email) {
-  const kvUrl = process.env.KV_REST_API_URL;
-  const kvToken = process.env.KV_REST_API_TOKEN;
-  if (!kvUrl || !kvToken) return;
-
-  try {
-    const redisKey = getDailyKey(email);
-    await fetch(`${kvUrl}/incr/${redisKey}`, {
-      method: "GET",
-      headers: { Authorization: `Bearer ${kvToken}` },
-    });
-    await fetch(`${kvUrl}/expire/${redisKey}/172800`, {
-      method: "GET",
-      headers: { Authorization: `Bearer ${kvToken}` },
-    });
-  } catch (error) {
-    console.error("Redis incrementDailyPromptCount error:", error.message);
-  }
-}
-
-// ─────────────────────────────────────────────
-// REDIS HELPERS — GLOBAL COUNTER
-// ─────────────────────────────────────────────
-
-async function incrementGlobalCount() {
-  const kvUrl = process.env.KV_REST_API_URL;
-  const kvToken = process.env.KV_REST_API_TOKEN;
-  if (!kvUrl || !kvToken) return 800;
-
-  try {
-    const response = await fetch(`${kvUrl}/incr/pp_global_count`, {
-      method: "GET",
-      headers: { Authorization: `Bearer ${kvToken}` },
-    });
-    const data = await response.json();
-    const rawCount = parseInt(data.result) || 1;
-    return rawCount + 799;
-  } catch (error) {
-    console.error("Redis incrementGlobalCount error:", error.message);
-    return 800;
-  }
 }
 
 // ─────────────────────────────────────────────
