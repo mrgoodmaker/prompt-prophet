@@ -1,6 +1,26 @@
 // pages/api/refine.js
 // Prompt Prophet — Layer 1 and Layer 2 API Handler
 
+// The AI model every call uses. Change it here only.
+// Retirement dates: https://platform.claude.com/docs/en/about-claude/model-deprecations
+const MODEL = "claude-sonnet-5-6";
+
+// A reply can start with a "thinking" block, so pick out the text blocks by type.
+// Thinking counts toward max_tokens, so a cut-off reply is treated as a failure.
+function readReply(data) {
+  if (data.stop_reason === "max_tokens") {
+    throw new Error("The AI reply was cut off before it finished");
+  }
+  const text = (data.content || [])
+    .filter((block) => block.type === "text")
+    .map((block) => block.text)
+    .join("");
+  if (!text.trim()) {
+    throw new Error("The AI returned an empty reply");
+  }
+  return text;
+}
+
 export default async function handler(req, res) {
   if (req.method !== "POST") {
     return res.status(405).json({ error: "Method not allowed" });
@@ -380,8 +400,8 @@ ${userInput}`;
       "anthropic-version": "2023-06-01",
     },
     body: JSON.stringify({
-      model: "claude-sonnet-4-20250514",
-      max_tokens: 2000,
+      model: MODEL,
+      max_tokens: 8000,
       system: systemPrompt,
       messages: [{ role: "user", content: userMessage }],
     }),
@@ -393,7 +413,7 @@ ${userInput}`;
   }
 
   const data = await response.json();
-  return data.content[0].text;
+  return readReply(data);
 }
 
 // ─────────────────────────────────────────────
@@ -588,8 +608,8 @@ Final constraint names the domain-specific behavioral failure mode.`;
       "anthropic-version": "2023-06-01",
     },
     body: JSON.stringify({
-      model: "claude-sonnet-4-20250514",
-      max_tokens: 8000,
+      model: MODEL,
+      max_tokens: 20000,
       system: systemPrompt,
       messages: [{ role: "user", content: userMessage }],
     }),
@@ -601,7 +621,7 @@ Final constraint names the domain-specific behavioral failure mode.`;
   }
 
   const data = await response.json();
-  const generatedPrompt = data.content[0].text;
+  const generatedPrompt = readReply(data);
 
   const auditedPrompt = await runActivationAudit(generatedPrompt, apiKey);
   return auditedPrompt;
@@ -691,8 +711,8 @@ ${generatedPrompt}`;
         "anthropic-version": "2023-06-01",
       },
       body: JSON.stringify({
-        model: "claude-sonnet-4-20250514",
-        max_tokens: 8000,
+        model: MODEL,
+        max_tokens: 20000,
         system: auditSystemPrompt,
         messages: [{ role: "user", content: auditUserMessage }],
       }),
@@ -705,7 +725,7 @@ ${generatedPrompt}`;
     }
 
     const auditData = await auditResponse.json();
-    const auditText = auditData.content[0].text.trim();
+    const auditText = readReply(auditData).trim();
     const cleanedText = auditText
       .replace(/^```json\s*/i, '')
       .replace(/^```\s*/i, '')
