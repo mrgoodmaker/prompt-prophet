@@ -53,7 +53,6 @@ export default function Home() {
   const [loading, setLoading] = useState(false);
   const [copied, setCopied] = useState(false);
   const [promptCount, setPromptCount] = useState(0);
-  const [globalPromptNumber, setGlobalPromptNumber] = useState(null);
   const [missionIndex, setMissionIndex] = useState(0);
   const [missionVisible, setMissionVisible] = useState(true);
   const [stageIndex, setStageIndex] = useState(0);
@@ -154,8 +153,12 @@ export default function Home() {
         body: JSON.stringify({ layer: 1, userInput, email }),
       });
       const data = await res.json();
-      setRefinedIntent(data.result);
-      setStep('confirm');
+      if (!res.ok) {
+        alert(data.error || 'Something went wrong. Please try again.');
+      } else {
+        setRefinedIntent(data.result);
+        setStep('confirm');
+      }
     } catch (e) {
       alert('Something went wrong. Please try again.');
     }
@@ -180,8 +183,14 @@ export default function Home() {
         setLoading(false);
         return;
       }
+      if (!res.ok) {
+        alert(data.error || 'Something went wrong. Please try again.');
+        setStep('confirm');
+        setPromptCount(prev => Math.max(prev - 1, 0));
+        setLoading(false);
+        return;
+      }
       setSeedPrompt(data.result);
-      if (data.globalPromptNumber) setGlobalPromptNumber(data.globalPromptNumber);
       if (data.promptCount !== null && data.promptCount !== undefined) {
         setPromptCount(data.promptCount);
       }
@@ -206,7 +215,6 @@ export default function Home() {
     setRefinedIntent('');
     setSeedPrompt('');
     setCopied(false);
-    setGlobalPromptNumber(null);
   };
 
   const handleEdit = () => {
@@ -226,7 +234,6 @@ export default function Home() {
     setStep('confirm');
     setSeedPrompt('');
     setCopied(false);
-    setGlobalPromptNumber(null);
   };
 
   const progressSteps = ['input', 'confirm', 'invisible', 'result'];
@@ -502,12 +509,6 @@ export default function Home() {
 
               {step === 'result' && (
                 <div>
-                  {globalPromptNumber && (
-                    <div style={styles.promptNumberRow}>
-                      <p style={styles.promptNumberLabel}>PROMPT #{globalPromptNumber.toLocaleString()} — DELIVERED</p>
-                    </div>
-                  )}
-
                   <p style={styles.cardLabel}>LAYER 03 — YOUR PRECISION PROMPT</p>
 
                   <div style={styles.pieStatement}>
@@ -917,19 +918,6 @@ const styles = {
     cursor: 'pointer',
     fontFamily: "'DM Sans', sans-serif",
     padding: 0,
-  },
-  promptNumberRow: {
-    marginBottom: '16px',
-    paddingBottom: '16px',
-    borderBottom: '1px solid #F0E8DC',
-  },
-  promptNumberLabel: {
-    fontSize: '11px',
-    fontWeight: '600',
-    letterSpacing: '0.2em',
-    textTransform: 'uppercase',
-    color: '#B87333',
-    margin: 0,
   },
   pieStatement: {
     background: 'linear-gradient(135deg, #FDF9F3, #F5ECD9)',
