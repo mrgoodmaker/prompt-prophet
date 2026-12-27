@@ -1,89 +1,56 @@
 // pages/api/subscribe.js
-// Prompt Prophet — Mailchimp email capture + Upstash Redis usage tracking
-// Uses daily key format matching refine.js — resets at midnight UTC.
+// Prompt Prophet: lets a visitor in, adds them to the Mailchimp list, and
+// reports how many free prompts they have used today.
+// The list and the counter are side services. If either is down, the visitor
+// still gets in and the problem goes to the server log.
+
+import { cleanEmail, promptsUsedToday } from "../../utils/usageLimits";
 
 export default async function handler(req, res) {
   if (req.method !== "POST") {
     return res.status(405).json({ error: "Method not allowed" });
   }
 
-  const { email } = req.body;
-
-  if (!email || !email.includes("@")) {
-    return res.status(400).json({ error: "A valid email address is required" });
+  const email = cleanEmail(req.body?.email);
+  if (!email) {
+    return res.status(400).json({ error: "Please enter a valid email address." });
   }
 
+  const [promptCount] = await Promise.all([
+    promptsUsedToday(email),
+    addToMailingList(email).catch((error) =>
+      console.error("Mailchimp unavailable, visitor let in anyway:", error.message)
+    ),
+  ]);
+
+  return res.status(200).json({ success: true, promptCount });
+}
+
+async function addToMailingList(email) {
   const apiKey = process.env.MAILCHIMP_API_KEY;
   const audienceId = process.env.MAILCHIMP_AUDIENCE_ID;
+  if (!apiKey || !audienceId) throw new Error("Mailchimp is not configured");
 
-  if (!apiKey || !audienceId) {
-    console.error("Mailchimp environment variables are not fully configured");
-    return res.status(500).json({ error: "Email service is not configured" });
-  }
-
-  const normalizedEmail = email.toLowerCase().trim();
-
-  try {
-    // Step 1 — Upsert contact into Mailchimp
-    const emailHash = md5(normalizedEmail);
-    const server = apiKey.split('-').pop();
-    const mailchimpUrl = `https://${server}.api.mailchimp.com/3.0/lists/${audienceId}/members/${emailHash}`;
-
-    const mailchimpResponse = await fetch(mailchimpUrl, {
+  const server = apiKey.split("-").pop();
+  const response = await fetch(
+    `https://${server}.api.mailchimp.com/3.0/lists/${audienceId}/members/${md5(email)}`,
+    {
       method: "PUT",
       headers: {
         "Content-Type": "application/json",
         Authorization: `Basic ${Buffer.from(`anystring:${apiKey}`).toString("base64")}`,
       },
       body: JSON.stringify({
-        email_address: normalizedEmail,
+        email_address: email,
         status_if_new: "subscribed",
         tags: ["Prompt Prophet"],
       }),
-    });
-
-    const mailchimpData = await mailchimpResponse.json();
-
-    if (!mailchimpResponse.ok) {
-      console.error("Mailchimp API error:", mailchimpData.title, mailchimpData.detail);
-      return res.status(400).json({
-        error: "We couldn't add that email address. Please try again.",
-      });
+      signal: AbortSignal.timeout(5000),
     }
-
-    console.log("Mailchimp: contact upserted", normalizedEmail, mailchimpData.status);
-
-    // Step 2 — Read today's daily prompt count from Redis
-    const kvUrl = process.env.KV_REST_API_URL;
-    const kvToken = process.env.KV_REST_API_TOKEN;
-
-    if (!kvUrl || !kvToken) {
-      console.error("Upstash KV environment variables not found — skipping count init");
-      return res.status(200).json({ success: true, promptCount: 0 });
-    }
-
-    // Use same daily key format as refine.js
-    const today = new Date().toISOString().slice(0, 10);
-    const dailyKey = `pp_daily:${normalizedEmail}:${today}`;
-
-    const getResponse = await fetch(`${kvUrl}/get/${dailyKey}`, {
-      headers: { Authorization: `Bearer ${kvToken}` },
-    });
-
-    const getData = await getResponse.json();
-    const todayCount = getData.result !== null && getData.result !== undefined
-      ? parseInt(getData.result)
-      : 0;
-
-    console.log("Redis: daily count for", normalizedEmail, "today:", todayCount);
-
-    return res.status(200).json({ success: true, promptCount: todayCount });
-
-  } catch (error) {
-    console.error("Subscribe unexpected error:", error.message);
-    return res.status(500).json({
-      error: "Something went wrong. Please try again.",
-    });
+  );
+  if (!response.ok) {
+    const data = await response.json().catch(() => ({}));
+    throw new Error(`${response.status} ${data.title || ""}`.trim());
   }
 }
 

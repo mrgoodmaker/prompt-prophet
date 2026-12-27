@@ -24,6 +24,7 @@ async function redis(command, key, ...args) {
   const path = [command, key, ...args].map(encodeURIComponent).join("/");
   const response = await fetch(`${url}/${path}`, {
     headers: { Authorization: `Bearer ${token}` },
+    signal: AbortSignal.timeout(3000),
   });
   if (!response.ok) throw new Error(`KV store returned ${response.status}`);
   return (await response.json()).result;
@@ -50,6 +51,17 @@ async function bump(key) {
 async function undo({ key, stored }) {
   if (!stored) return bumpMemory(key, -1);
   await redis("decr", key).catch((e) => console.error("Usage undo failed:", e.message));
+}
+
+// How many finished prompts this email has used today. Never throws.
+export async function promptsUsedToday(email) {
+  const key = `pp_daily:${email}:${today()}`;
+  try {
+    return Number(await redis("get", key)) || 0;
+  } catch (error) {
+    console.error("Usage limit store unavailable:", error.message);
+    return memory.get(key) || 0;
+  }
 }
 
 export function cleanEmail(email) {
